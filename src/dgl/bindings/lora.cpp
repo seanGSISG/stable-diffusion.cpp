@@ -6,6 +6,7 @@
 #include "dgl/context.h"
 #include "dgl/executor.h"
 #include "dgl/models/lora.h"
+#include "dgl/run_plan.h"
 
 namespace sd::dgl {
 
@@ -62,11 +63,18 @@ namespace sd::dgl {
         return prepared;
     }
 
+    static Value derive(const Value& model, std::shared_ptr<models::LoraConfig> config, RunState& run) {
+        auto variant = run.context.derive_model(model, std::move(config));
+        if (run.plan)
+            run.plan->model_derived(model, variant);
+        return variant;
+    }
+
     Value apply_lora(Values& args, RunState& run) {
         const auto& model = args.at("model");
         auto config       = lora_config(model, args);
         config->bindings.push_back({args.at("lora").as<models::LoraFile>(), lora_weight(args)});
-        return run.context.derive_model(model, std::move(config));
+        return derive(model, std::move(config), run);
     }
 
     Value apply_loras(Values& args, RunState& run) {
@@ -82,6 +90,6 @@ namespace sd::dgl {
         const bool require_match = get_bool(args, "require_match");
         for (size_t i = 0; i < loras.size(); ++i)
             config->bindings.push_back({loras[i].as<models::LoraFile>(), finite_weight(weights[i].scalar.get<double>()), require_match});
-        return run.context.derive_model(model, std::move(config));
+        return derive(model, std::move(config), run);
     }
 }  // namespace sd::dgl

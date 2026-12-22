@@ -50,6 +50,8 @@ namespace sd::dgl {
         Value load_resource(const Expr* expression, const Registry::Entry& operation, Values& args);
         void enter(const Expr* statement, const std::vector<const Expr*>& call_path = {}, bool after = false);
         void resource_loaded(const Expr* expression, const Value& value);
+        // Makes the plan follow a model variant, such as one with LoRAs, so that its weights are prefetched.
+        void model_derived(const Value& base, const Value& variant);
     };
 }
 

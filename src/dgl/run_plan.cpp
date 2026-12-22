@@ -366,6 +366,15 @@ namespace sd::dgl {
             }
     }
 
+    void RunPlan::model_derived(const Value& base, const Value& variant) {
+        const auto id    = model_from_value(base).model_weights->id();
+        const auto entry = std::find_if(models_.begin(), models_.end(), [&](const auto& model) { return model.id == id; });
+        if (entry == models_.end())
+            return;
+        entry->id = model_from_value(variant).model_weights->id();
+        update_priorities();
+    }
+
     void RunPlan::resource_loaded(const Expr* expression, const Value& value) {
         prepared_.erase(expression);
         for (const auto& call : graph_.resources) {
