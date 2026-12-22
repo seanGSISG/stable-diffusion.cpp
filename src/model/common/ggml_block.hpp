@@ -77,6 +77,7 @@ protected:
     bool force_prec_f32;
     uint32_t precision_flags    = 0;
     bool has_weight_scale       = false;
+    bool has_pre_quant_scale    = false;
     int w4_convrot_kind         = 0;
     bool int8_convrot           = false;
     int int8_convrot_group_size = 0;
@@ -109,6 +110,11 @@ protected:
             const int64_t scale_nelements = weight_scale_elements(weight_scale_storage->second, out_features, prefix + "weight_scale");
             params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
             has_weight_scale              = true;
+        }
+        // AWQ exports divide the weight columns by this scale, so the layer input is multiplied by it.
+        has_pre_quant_scale = tensor_storage_map.find(prefix + "pre_quant_scale") != tensor_storage_map.end();
+        if (has_pre_quant_scale) {
+            params["pre_quant_scale"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, in_features);
         }
         if (w4_convrot_kind == 2) {
             params["weight_codebook"]  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
@@ -166,6 +172,9 @@ public:
         if (sliced && (ctx->weight_adapter || w4_convrot_kind)) {
             // Adapter updates and W4 metadata still describe the complete output axis.
             return ggml_ext_slice(ctx, forward(ctx, x), 0, begin, end, false);
+        }
+        if (has_pre_quant_scale) {
+            x = ggml_mul(ctx->ggml_ctx, x, params["pre_quant_scale"]);
         }
         auto select_rows = [&](ggml_tensor* tensor, int axis) {
             return sliced ? ggml_ext_slice(ctx, tensor, axis, begin, end, false) : tensor;
