@@ -1175,9 +1175,11 @@ namespace WAN {
             return x;
         }
 
+        // All frames from constant_from on are equal, so their chunks can share one input.
         ggml_tensor* encode(GGMLRunnerContext* ctx,
                             ggml_tensor* x,
-                            int64_t b = 1) {
+                            int64_t b             = 1,
+                            int64_t constant_from = INT64_MAX) {
             // x: [b*c, t, h, w]
             GGML_ASSERT(b == 1);
             GGML_ASSERT(decode_only == false);
@@ -1197,14 +1199,16 @@ namespace WAN {
             int64_t t     = x->ne[2];
             int64_t iter_ = 1 + (t - 1) / 4;
             ggml_tensor* out;
+            ggml_tensor* in = nullptr;
             for (int i = 0; i < iter_; i++) {
                 _enc_conv_idx = 0;
                 if (i == 0) {
-                    auto in = ggml_ext_slice(ctx, x, 2, 0, 1);  // [b*c, 1, h, w]
-                    out     = encoder->forward(ctx, in, b, _enc_feat_map, _enc_conv_idx, i);
+                    in  = ggml_ext_slice(ctx, x, 2, 0, 1);  // [b*c, 1, h, w]
+                    out = encoder->forward(ctx, in, b, _enc_feat_map, _enc_conv_idx, i);
                 } else {
                     // if is_2D, drop 3 out of 4 frames
-                    auto in   = ggml_ext_slice(ctx, x, 2, 1 + 4 * (i - 1), (is_2D ? 1 - 3 : 1) + 4 * i);  // [b*c, 4, h, w]
+                    if (i == 1 || 1 + 4 * (i - 2) < constant_from)
+                        in = ggml_ext_slice(ctx, x, 2, 1 + 4 * (i - 1), (is_2D ? 1 - 3 : 1) + 4 * i);  // [b*c, 4, h, w]
                     auto out_ = encoder->forward(ctx, in, b, _enc_feat_map, _enc_conv_idx, i);
                     out       = ggml_concat(ctx->ggml_ctx, out, out_, 2);
                 }
@@ -1433,12 +1437,38 @@ namespace WAN {
             return static_cast<int>(ae.z_dim);
         }
 
+        // First frame from which all frames are equal. Image-to-video pads its start picture with constant frames.
+        static int64_t find_constant_from(const sd::Tensor<float>& video) {
+            const auto& shape = video.shape();  // [w, h, t, ...]
+            if (video.dim() < 3 || shape[2] < 2)
+                return INT64_MAX;
+            const int64_t frame = shape[0] * shape[1], frames = shape[2];
+            const int64_t planes = video.numel() / (frame * frames);
+            int64_t first        = frames - 1;
+            for (; first > 0; --first) {
+                for (int64_t plane = 0; plane < planes; ++plane) {
+                    const float* start = video.data() + plane * frames * frame;
+                    if (memcmp(start + (first - 1) * frame, start + (frames - 1) * frame, frame * sizeof(float)) != 0)
+                        return first;
+                }
+            }
+            return first;
+        }
+
         ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
+            return build_graph(z, decode_graph, INT64_MAX);
+        }
+
+        ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph, int64_t constant_from) {
             ggml_cgraph* gf = new_graph_custom(10240 * z->ne[2]);
 
             auto runner_ctx = get_context();
 
-            ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z);
+            ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z, 1, constant_from);
+            if (constant_from != INT64_MAX) {
+                const size_t shared = ggml_ext_share_equal_nodes(out);
+                LOG_VERBOSE("Wan VAE encode: frames are equal from frame %lld, %zu graph nodes shared", (long long)constant_from, shared);
+            }
 
             ggml_build_forward_expand(gf, out);
 
@@ -1530,8 +1560,9 @@ namespace WAN {
             if (z.dim() == 4) {
                 input = z.unsqueeze(2);
             }
-            auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(make_input(input.empty() ? z : input), decode_graph);
+            const int64_t constant_from = decode_graph ? INT64_MAX : find_constant_from(input.empty() ? z : input);
+            auto get_graph              = [&]() -> ggml_cgraph* {
+                return build_graph(make_input(input.empty() ? z : input), decode_graph, constant_from);
             };
             auto result = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false),
                                                           input.empty() ? z.dim() : input.dim());

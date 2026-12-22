@@ -1,5 +1,9 @@
 #include "core/ggml_extend.h"
 
+#include <array>
+#include <unordered_set>
+#include <unordered_map>
+#include <string>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -76,6 +80,90 @@ ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
     }
 
     return x;
+}
+
+size_t ggml_ext_share_equal_nodes(ggml_tensor* output) {
+    // Post-order list of all nodes, sources first.
+    std::vector<ggml_tensor*> order;
+    std::unordered_set<ggml_tensor*> seen{output};
+    std::vector<std::pair<ggml_tensor*, int>> stack{{output, 0}};
+    while (!stack.empty()) {
+        auto& [node, next] = stack.back();
+        if (next == GGML_MAX_SRC) {
+            order.push_back(node);
+            stack.pop_back();
+            continue;
+        }
+        ggml_tensor* source = node->src[next++];
+        if (source != nullptr && seen.insert(source).second)
+            stack.push_back({source, 0});
+    }
+    // Plan first and change nothing until the plan is known to be safe.
+    struct Links {
+        std::array<ggml_tensor*, GGML_MAX_SRC> src;
+        ggml_tensor* view_src;
+    };
+    std::unordered_map<const ggml_tensor*, ggml_tensor*> replacement;
+    std::unordered_map<const ggml_tensor*, Links> links;
+    std::unordered_map<const ggml_tensor*, int> uses;
+    std::unordered_map<std::string, ggml_tensor*> nodes;
+    auto resolve = [&](ggml_tensor* tensor) {
+        const auto found = replacement.find(tensor);
+        return found == replacement.end() ? tensor : found->second;
+    };
+    for (ggml_tensor* node : order) {
+        if (node->op == GGML_OP_NONE)
+            continue;
+        Links link;
+        for (int i = 0; i < GGML_MAX_SRC; ++i)
+            link.src[i] = resolve(node->src[i]);
+        link.view_src = resolve(node->view_src);
+        std::string key;
+        auto append = [&](const auto& field) { key.append(reinterpret_cast<const char*>(&field), sizeof(field)); };
+        append(node->op);
+        append(node->type);
+        append(node->ne);
+        append(node->nb);
+        append(node->op_params);
+        append(link.src);
+        append(link.view_src);
+        append(node->view_offs);
+        const auto [found, inserted] = nodes.emplace(std::move(key), node);
+        if (!inserted) {
+            replacement[node] = found->second;
+            continue;
+        }
+        for (const auto* source : link.src)
+            if (source != nullptr)
+                ++uses[source];
+        links.emplace(node, link);
+    }
+
+    // An in-place operation overwrites its source, so nothing else may read that source or a view of it.
+    for (const auto& [node, link] : links) {
+        const bool plain_view = node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
+                                node->op == GGML_OP_TRANSPOSE;
+        if (link.view_src == nullptr || plain_view)
+            continue;
+        const ggml_tensor* source = link.src[0];
+        while (true) {
+            if (source == nullptr || uses[source] != 1)
+                return 0;
+            const auto next = links.find(source);
+            if (next == links.end() || next->second.view_src == nullptr)
+                break;
+            source = next->second.src[0];
+        }
+        if (source != link.view_src)
+            return 0;
+    }
+
+    for (auto& [node, link] : links) {
+        auto* target = const_cast<ggml_tensor*>(node);
+        std::copy(link.src.begin(), link.src.end(), target->src);
+        target->view_src = link.view_src;
+    }
+    return replacement.size();
 }
 
 std::vector<ggml_tensor*> ggml_ext_chunk(GGMLRunnerContext* runner_ctx,

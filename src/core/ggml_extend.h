@@ -63,6 +63,11 @@ void ggml_ext_for_each_token_tile(GGMLRunnerContext* ctx, ggml_tensor* input, in
 }
 
 // example: [N, 3*C, H, W] => ([N, C, H, W], [N, C, H, W], [N, C, H, W])
+// Makes nodes with the same operation, parameters and sources share one result, and returns the number of removed nodes.
+// Call it before the output is added to a graph. Nothing changes when sharing could let an in-place operation overwrite
+// a value that another node still reads.
+size_t ggml_ext_share_equal_nodes(ggml_tensor* output);
+
 std::vector<ggml_tensor*> ggml_ext_chunk(GGMLRunnerContext* runner_ctx,
                                          ggml_tensor* x,
                                          int num,
