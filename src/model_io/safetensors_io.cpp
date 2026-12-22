@@ -71,6 +71,23 @@ struct ComfyQuantConfig {
     int weight_group_size = 0;
 };
 
+static ComfyQuantConfig parse_comfy_quant_config(const nlohmann::json& json) {
+    ComfyQuantConfig config;
+    config.format             = json.value("format", "");
+    config.convrot            = json.value("convrot", false);
+    if (config.format == "convrot_w4a4" || config.format == "asym_w4a8_int8") {
+        // Packed W4 formats imply rotation, including exports without the INT8 convrot flag.
+        config.convrot = true;
+    }
+    config.group_size        = json.value("convrot_groupsize", config.convrot ? 256 : 0);
+    config.weight_group_size = json.value("group_size", 0);
+    if (config.format == "asym_w4a8_int8") {
+        // ComfyUI defaults the W4A8 weight group size to 16 when the key is missing.
+        config.weight_group_size = json.value("group_size", 16);
+    }
+    return config;
+}
+
 static bool read_comfy_quant_config(std::ifstream& file,
                                     const std::string& file_path,
                                     const std::string& tensor_name,
@@ -94,19 +111,7 @@ static bool read_comfy_quant_config(std::ifstream& file,
     }
 
     try {
-        const nlohmann::json json = nlohmann::json::parse(data.data(), data.data() + size);
-        config.format             = json.value("format", "");
-        config.convrot            = json.value("convrot", false);
-        if (config.format == "convrot_w4a4" || config.format == "asym_w4a8_int8") {
-            // Packed W4 formats imply rotation, including exports without the INT8 convrot flag.
-            config.convrot = true;
-        }
-        config.group_size        = json.value("convrot_groupsize", config.convrot ? 256 : 0);
-        config.weight_group_size = json.value("group_size", 0);
-        if (config.format == "asym_w4a8_int8") {
-            // ComfyUI defaults the W4A8 weight group size to 16 when the key is missing.
-            config.weight_group_size = json.value("group_size", 16);
-        }
+        config = parse_comfy_quant_config(nlohmann::json::parse(data.data(), data.data() + size));
     } catch (const std::exception&) {
         set_error(error, "parsing ComfyUI quantization metadata tensor failed: '" + tensor_name + "'");
         return false;
@@ -322,10 +327,29 @@ bool read_safetensors_file(const std::string& file_path,
         const std::string module_name = name.substr(0, name.size() - std::string(".comfy_quant").size());
         comfy_quant_configs.emplace(module_name, std::move(config));
     }
+    // Some exports label the layers only in the file header. A label tensor wins over the header.
+    if (const auto file_metadata = tensors.find("__metadata__"); file_metadata != tensors.end() && file_metadata->is_object()) {
+        if (const auto item = file_metadata->find("_quantization_metadata"); item != file_metadata->end() && item->is_string()) {
+            try {
+                const nlohmann::json quantization = nlohmann::json::parse(item->get<std::string>());
+                if (const auto layers = quantization.find("layers"); layers != quantization.end()) {
+                    for (const auto& layer : layers->items())
+                        comfy_quant_configs.emplace(layer.key(), parse_comfy_quant_config(layer.value()));
+                }
+            } catch (const std::exception&) {
+                set_error(error, "parsing ComfyUI quantization metadata failed: '" + file_path + "'");
+                return false;
+            }
+        }
+    }
+    auto is_nvfp4_module = [&](const std::string& module_name) {
+        const auto config = comfy_quant_configs.find(module_name);
+        return config != comfy_quant_configs.end() && config->second.format == "nvfp4";
+    };
 
     tensor_storages.clear();
     for (const auto& item : tensors.items()) {
-        const std::string& name = item.key();
+        std::string name = item.key();
         // ComfyUI FP8 activation scales cancel when inference uses F16/F32 activations.
         if (name == "__metadata__" || ends_with(name, ".comfy_quant") || ends_with(name, ".scale_input"))
             continue;
@@ -337,8 +361,36 @@ bool read_safetensors_file(const std::string& file_path,
             tensor_names->insert(name);
 
         const auto& dtype = entry.dtype;
+        if (ends_with(name, ".weight") && is_nvfp4_module(name.substr(0, name.size() - std::string(".weight").size()))) {
+            SafetensorsEntry scales;
+            const auto scale_item = tensors.find(name + "_scale");
+            if (scale_item == tensors.end() || !tensors.contains(name + "_scale_2")) {
+                set_error(error, "missing ComfyUI NVFP4 scales for tensor '" + name + "'");
+                return false;
+            }
+            if (!header.parse_entry(name + "_scale", *scale_item, scales, error))
+                return false;
+            // One ggml block needs 64 columns. The scales are padded to tiles of 128 rows.
+            if (dtype != "U8" || entry.shape.size() != 2 || entry.shape[0] <= 0 || entry.shape[1] <= 0 || entry.shape[1] % 32 != 0 ||
+                scales.dtype != "F8_E4M3" || scales.elements != scales.bytes ||
+                scales.elements != uint64_t((entry.shape[0] + 127) / 128 * 128) * uint64_t(entry.shape[1] / 8)) {
+                set_error(error, "unsupported ComfyUI NVFP4 layout for tensor '" + name + "'");
+                return false;
+            }
+            const int64_t ne[] = {entry.shape[1] * 2, entry.shape[0]};
+            TensorStorage tensor_storage(name, GGML_TYPE_NVFP4, ne, 2, 0, entry.offset);
+            tensor_storage.nvfp4_scale_offset = scales.offset;
+            tensor_storages.push_back(tensor_storage);
+            continue;
+        }
         if (dtype == "U8")
             continue;
+
+        // The block scales are part of the NVFP4 weight. The per-tensor scale multiplies the layer output.
+        if (ends_with(name, ".weight_scale") && is_nvfp4_module(name.substr(0, name.rfind('.'))))
+            continue;
+        if (ends_with(name, ".weight_scale_2") && is_nvfp4_module(name.substr(0, name.rfind('.'))))
+            name.resize(name.size() - 2);
 
         ggml_type type = safetensors_dtype_to_ggml_type(dtype);
         if (type == GGML_TYPE_COUNT) {

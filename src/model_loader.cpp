@@ -111,6 +111,36 @@ void i64_to_i32_vec(int64_t* src, int32_t* dst, int64_t n) {
     }
 }
 
+static size_t comfy_nvfp4_scale_bytes(const TensorStorage& tensor) {
+    return (size_t)((tensor.ne[1] + 127) / 128 * 128 * (tensor.ne[0] / 16));
+}
+
+// Joins ComfyUI NVFP4 values and block scales into ggml NVFP4 blocks without changing a value.
+// ComfyUI packs the even element in the high nibble, and stores one E4M3 scale per 16 elements in the
+// cuBLAS tiled layout: tiles of 128 rows by 4 scales, each interleaved over 32 rows.
+// ggml stores 4 scales and then 64 elements; within 16 elements, element j shares a byte with j + 8.
+static void comfy_nvfp4_to_ggml(const uint8_t* values, const uint8_t* scales, uint8_t* dst, int64_t n_per_row, int64_t nrows) {
+    const int64_t blocks_per_row = n_per_row / 64;
+    for (int64_t row = 0; row < nrows; row++) {
+        const int64_t tile_row     = row / 128 * blocks_per_row;
+        const int64_t scale_in_row = (row % 32) * 16 + (row % 128) / 32 * 4;
+        for (int64_t block = 0; block < blocks_per_row; block++) {
+            memcpy(dst, scales + (tile_row + block) * 512 + scale_in_row, 4);
+            dst += 4;
+            for (int sub = 0; sub < 4; sub++) {
+                for (int j = 0; j < 8; j++) {
+                    const int shift    = j % 2 == 0 ? 4 : 0;
+                    const uint8_t low  = (values[j / 2] >> shift) & 0x0F;
+                    const uint8_t high = (values[j / 2 + 4] >> shift) & 0x0F;
+                    dst[j]             = low | (high << 4);
+                }
+                values += 8;
+                dst += 8;
+            }
+        }
+    }
+}
+
 void convert_tensor(void* src,
                     ggml_type src_type,
                     void* dst,
@@ -1097,6 +1127,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
             if (tensor_storage.is_f64 ||
                 tensor_storage.is_i64 ||
+                tensor_storage.nvfp4_scale_offset ||
 #ifdef SD_USE_UPSTREAM_GGML
                 tensor_storage.is_f8_e4m3 ||
                 tensor_storage.is_f8_e5m2 ||
@@ -1294,6 +1325,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
 
                 std::vector<uint8_t> read_buffer;
                 std::vector<uint8_t> convert_buffer;
+                std::vector<uint8_t> nvfp4_buffer;
                 std::vector<uint8_t> zip_entry_buffer;
 
                 while (true) {
@@ -1332,7 +1364,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
 
                     size_t nbytes_to_read = tensor_storage.nbytes_to_read();
 
-                    auto read_data = [&](char* buf, size_t n) -> bool {
+                    auto read_data = [&](char* buf, size_t n, uint64_t offset) -> bool {
                         if (zip != nullptr) {
                             if (zip_entry_openbyindex(zip, tensor_storage.index_in_zip) != 0) {
                                 LOG_ERROR("failed to open zip entry for tensor '%s'", tensor_storage.name.c_str());
@@ -1373,12 +1405,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                             }
                             zip_entry_close(zip);
                         } else if (mmapped) {
-                            if (!mmapped->copy_data(buf, n, tensor_storage.offset)) {
+                            if (!mmapped->copy_data(buf, n, offset)) {
                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
                                 return false;
                             }
                         } else {
-                            file.seekg(tensor_storage.offset);
+                            file.seekg(offset);
                             file.read(buf, n);
                             if (!file) {
                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
@@ -1394,7 +1426,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                     if (dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer)) {
                         if (tensor_storage.type == dst_tensor->type) {
                             GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
-                            if (tensor_storage.is_f64 || tensor_storage.is_i64) {
+                            if (tensor_storage.nvfp4_scale_offset) {
+                                read_buf = nullptr;
+                            } else if (tensor_storage.is_f64 || tensor_storage.is_i64) {
                                 read_buffer.resize(tensor_storage.nbytes_to_read());
                                 read_buf = (char*)read_buffer.data();
                             } else {
@@ -1419,7 +1453,13 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                     }
 
                     t0 = ggml_time_ms();
-                    if (!read_data(read_buf, nbytes_to_read)) {
+                    const size_t nvfp4_scale_bytes = tensor_storage.nvfp4_scale_offset ? comfy_nvfp4_scale_bytes(tensor_storage) : 0;
+                    if (tensor_storage.nvfp4_scale_offset) {
+                        nvfp4_buffer.resize(nbytes_to_read + nvfp4_scale_bytes);
+                        read_buf = (char*)nvfp4_buffer.data();
+                    }
+                    if (!read_data(read_buf, nbytes_to_read, tensor_storage.offset) ||
+                        (nvfp4_scale_bytes && !read_data(read_buf + nbytes_to_read, nvfp4_scale_bytes, tensor_storage.nvfp4_scale_offset))) {
                         failed = true;
                         break;
                     }
@@ -1427,7 +1467,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                     read_time_ms.fetch_add(t1 - t0);
 
                     t0 = ggml_time_ms();
-                    if (tensor_storage.is_f64) {
+                    if (tensor_storage.nvfp4_scale_offset) {
+                        comfy_nvfp4_to_ggml(nvfp4_buffer.data(), nvfp4_buffer.data() + nbytes_to_read, (uint8_t*)target_buf,
+                                            tensor_storage.ne[0], tensor_storage.ne[1]);
+                    } else if (tensor_storage.is_f64) {
                         f64_to_f32_vec((double*)read_buf, (float*)target_buf, tensor_storage.nelements());
                     } else if (tensor_storage.is_i64) {
                         i64_to_i32_vec((int64_t*)read_buf, (int32_t*)target_buf, tensor_storage.nelements());
@@ -1454,7 +1497,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                        (int)tensor_storage.ne[0],
                                        std::move(imatrix));
                     } else {
-                        convert_buf = read_buf;
+                        convert_buf = target_buf;
                     }
                     t1 = ggml_time_ms();
                     convert_time_ms.fetch_add(t1 - t0);

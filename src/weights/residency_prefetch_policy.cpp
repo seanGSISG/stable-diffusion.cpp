@@ -34,7 +34,7 @@ namespace sd::weights {
         for (const auto& source : state.sources) {
             if (source.index_in_zip >= 0)
                 return SIZE_MAX;
-            if (source.type == state.tensor->type && !source.is_f64 && !source.is_i64)
+            if (source.type == state.tensor->type && !source.is_f64 && !source.is_i64 && !source.nvfp4_scale_offset)
                 continue;
             largest = std::max(largest, static_cast<size_t>(std::max(source.nbytes(), source.nbytes_to_read())));
             if (source.type != state.tensor->type) {

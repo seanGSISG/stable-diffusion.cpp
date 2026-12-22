@@ -36,6 +36,9 @@ struct TensorStorage {
     int w4_convrot_kind         = 0;
     bool int8_convrot           = false;
     int int8_convrot_group_size = 0;
+    // ComfyUI NVFP4 keeps packed values and tiled block scales in two tensors. When non-zero, this is the file
+    // offset of the scales, and the loader joins both into GGML_TYPE_NVFP4 blocks.
+    uint64_t nvfp4_scale_offset = 0;
     int64_t ne[SD_MAX_DIMS]     = {1, 1, 1, 1, 1};
     int n_dims                  = 0;
 
@@ -68,7 +71,10 @@ struct TensorStorage {
     }
 
     int64_t nbytes_to_read() const {
-        if (is_f64 || is_i64) {
+        if (nvfp4_scale_offset) {
+            // Packed 4-bit values only. The scales are a separate read.
+            return nelements() / 2;
+        } else if (is_f64 || is_i64) {
             return nbytes() * 2;
 #ifdef SD_USE_UPSTREAM_GGML
         } else if (is_f8_e4m3 || is_f8_e5m2) {

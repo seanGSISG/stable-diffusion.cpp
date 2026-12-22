@@ -293,6 +293,8 @@ protected:
                 }
                 GGML_ASSERT(remainder == 1 && embedding_dim % int8_convrot_group_size == 0);
             }
+        } else if (weight_storage != tensor_storage_map.end() && weight_storage->second.nvfp4_scale_offset) {
+            throw std::runtime_error("ComfyUI NVFP4 is not supported for the embedding '" + prefix + "weight'");
         } else if (!support_get_rows(wtype)) {
             wtype = GGML_TYPE_F32;
         }
