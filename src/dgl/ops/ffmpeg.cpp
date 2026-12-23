@@ -263,6 +263,8 @@ namespace sd::dgl::ops {
         const auto crf = std::to_string(40 - options.quality * 22 / 100);
         if (format == "mp4") {
             args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});
+            // FFmpeg converts RGB with BT.601. Without a label, players expect BT.709 from about 720 lines up and show wrong colors.
+            args.insert(args.end(), {"-colorspace", "smpte170m", "-color_range", "tv"});
             if (audio)
                 args.insert(args.end(), {"-c:a", "aac"});
             args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
